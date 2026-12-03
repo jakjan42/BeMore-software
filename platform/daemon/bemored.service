@@ -1,0 +1,24 @@
+[Unit]
+Description=BeMore console platform daemon
+After=local-fs.target
+
+[Service]
+Type=simple
+User=bemored
+Group=bemored
+EnvironmentFile=/etc/bemored/bemored.conf
+ExecStart=/opt/bemored/bemored
+# `systemctl reload bemored` -> triggers an immediate check
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+# Light hardening. If on_modified() needs to write somewhere, add:
+#   ReadWritePaths=/path/it/writes/to
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

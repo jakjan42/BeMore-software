@@ -22,7 +22,32 @@
  * /sys/class/gpio/gpiochipN/label or by `gpioinfo`. Pins are acquired through
  * the GPIO descriptor consumer API (gpiod_get_index() via a lookup table).
  *
- * Mode (fixed at creation, default "r"):
+ *   /dev/i2c_reg_create   "<name>:<adapter>:<addr>:<reg>[:r|w|rw]"  -> /dev/<name>
+ *   /dev/i2c_reg_delete   "<name>"                     delete an i2c register device
+ *                         "rule:<name>:<value>:<code>" delete a register->key rule
+ *   /dev/i2c_reg_rule     "<name>:<value>:<code>"      add register-value -> key rule
+ *                         (register must be readable)
+ *
+ *   /dev/i2c_event_rule   "<event_key>:<name>:<value>"
+ *                         when key <event_key> is pressed on any input device,
+ *                         write <value> to i2c register device <name> (must be
+ *                         writable). Delete with i2c_reg_delete:
+ *                         "evrule:<event_key>:<name>:<value>"
+ *   /dev/gpio_reset       any write: delete every device and rule and drop the
+ *                         advertised keys, back to the state after insmod
+ *
+ * I2C registers: <adapter> is the i2c bus number (/dev/i2c-<adapter>), <addr>
+ * the 7-bit device address, <reg> the register number (one byte). Numbers may
+ * be decimal or 0x-hex. A read is: write <reg>, then (repeated start) read one
+ * byte. A write is: write <reg>, <value> as one two-byte transfer. The adapter
+ * is used directly (like i2c-dev), no i2c client is instantiated, and it is only
+ * referenced for the duration of each access. Modes: r, w or rw (default r).
+ * Device read -> decimal register value; write -> value (decimal or 0x-hex).
+ * Register->key rules behave like bus->key rules (key held while the register
+ * equals <value>, polled every poll_ms, no debounce).
+ * /dev/gpio_delete also accepts the names of i2c register devices.
+ *
+ * GPIO mode (fixed at creation, default "r"):
  *   r  readable: pins are requested as inputs; the device can be read, writes
  *      fail with -EPERM. Readable buses may be the source of bus->key rules.
  *   w  writable: pins are requested as outputs (driven low initially); the
@@ -49,6 +74,7 @@
 #include <linux/mutex.h>
 #include <linux/kref.h>
 #include <linux/gpio/consumer.h>
+#include <linux/i2c.h>
 #include <linux/gpio/machine.h>
 #include <linux/platform_device.h>
 #include <linux/input.h>
@@ -64,6 +90,11 @@
 #define NAME_BUS	"gpio_bus_create"
 #define NAME_RULE	"gpio_rule"
 #define NAME_EVRULE	"gpio_event_rule"
+#define NAME_I2C_CREATE	"i2c_reg_create"
+#define NAME_I2C_DELETE	"i2c_reg_delete"
+#define NAME_I2C_RULE	"i2c_reg_rule"
+#define NAME_I2C_EVRULE	"i2c_event_rule"
+#define NAME_RESET	"gpio_reset"
 
 #define MAX_NAME	31
 #define MAX_BUS_PINS	64
@@ -97,6 +128,9 @@ static DEFINE_MUTEX(g_lock);		/* protects the lists below */
 static LIST_HEAD(gpio_devs);
 static LIST_HEAD(bus_devs);
 static LIST_HEAD(rules);
+static LIST_HEAD(i2c_regs);
+static LIST_HEAD(i2c_rules);
+static unsigned int i2c_next_id;	/* ids are never reused; g_lock */
 static struct input_dev *idev;
 static struct delayed_work poll_work;
 static struct platform_device *vbus_pdev;	/* consumer device for gpiod_get() */
@@ -110,13 +144,23 @@ struct ev_rule {
 	u64 value;
 };
 
+/* key event -> i2c register write; targets the register by its unique id */
+struct i2c_ev_rule {
+	struct list_head node;
+	unsigned int code;
+	unsigned int reg_id;
+	u8 value;
+};
+
 struct ev_action {
-	unsigned int bus_id;
+	bool i2c;		/* target is an i2c register (else a bus) */
+	unsigned int id;	/* bus id or i2c register id */
 	u64 value;
 };
 
 static DEFINE_SPINLOCK(ev_lock);	/* protects ev_rules and ev_fifo */
 static LIST_HEAD(ev_rules);
+static LIST_HEAD(ev_i2c_rules);
 static DEFINE_KFIFO(ev_fifo, struct ev_action, 64);
 static struct work_struct ev_work;
 
@@ -158,6 +202,32 @@ struct rule {
 	bool active;
 };
 
+struct i2c_reg {
+	struct list_head node;
+	struct miscdevice misc;
+	char name[MAX_NAME + 1];
+	unsigned int id;	/* unique, never reused */
+	int adapter;		/* i2c bus number */
+	u16 addr;		/* 7-bit device address */
+	u8 reg;			/* register number */
+	bool readable;
+	bool writable;
+	bool dead;
+	u8 last;		/* poll_fn only: last value seen */
+	bool have_last;
+	int last_err;		/* poll_fn only: last error seen */
+	struct mutex lock;
+	struct kref ref;
+};
+
+struct i2c_rule {
+	struct list_head node;
+	struct i2c_reg *reg;
+	u8 value;
+	unsigned int code;
+	bool active;
+};
+
 /* -------------------------------------------------------------- helpers */
 
 static char *get_cmd(const char __user *u, size_t len, char *buf)
@@ -187,16 +257,22 @@ static bool name_in_use(const char *name)
 {
 	struct gpio_dev *g;
 	struct bus_dev *b;
+	struct i2c_reg *ir;
 
 	if (!strcmp(name, NAME_CREATE) || !strcmp(name, NAME_DELETE) ||
 	    !strcmp(name, NAME_BUS) || !strcmp(name, NAME_RULE) ||
-	    !strcmp(name, NAME_EVRULE))
+	    !strcmp(name, NAME_EVRULE) || !strcmp(name, NAME_I2C_CREATE) ||
+	    !strcmp(name, NAME_I2C_DELETE) || !strcmp(name, NAME_I2C_RULE) ||
+	    !strcmp(name, NAME_I2C_EVRULE) || !strcmp(name, NAME_RESET))
 		return true;
 	list_for_each_entry(g, &gpio_devs, node)
 		if (!strcmp(g->name, name))
 			return true;
 	list_for_each_entry(b, &bus_devs, node)
 		if (!strcmp(b->name, name))
+			return true;
+	list_for_each_entry(ir, &i2c_regs, node)
+		if (!strcmp(ir->name, name))
 			return true;
 	return false;
 }
@@ -500,6 +576,165 @@ static const struct file_operations bus_fops = {
 	.write = bus_fop_write,
 };
 
+/* ---------------------------------------------- i2c register (fops) */
+
+static void i2c_reg_release_mem(struct kref *k)
+{
+	kfree(container_of(k, struct i2c_reg, ref));
+}
+
+/* write <reg>, repeated start, read one byte. d->lock held by caller. */
+static int i2c_reg_xfer_read(struct i2c_reg *d, u8 *val)
+{
+	struct i2c_adapter *adap;
+	struct i2c_msg msgs[2];
+	u8 *buf;
+	int ret;
+
+	buf = kmalloc(2, GFP_KERNEL);	/* DMA-safe, unlike the stack */
+	if (!buf)
+		return -ENOMEM;
+	adap = i2c_get_adapter(d->adapter);
+	if (!adap) {
+		kfree(buf);
+		return -ENODEV;
+	}
+	buf[0] = d->reg;
+	msgs[0].addr = d->addr;
+	msgs[0].flags = 0;
+	msgs[0].len = 1;
+	msgs[0].buf = &buf[0];
+	msgs[1].addr = d->addr;
+	msgs[1].flags = I2C_M_RD;
+	msgs[1].len = 1;
+	msgs[1].buf = &buf[1];
+
+	ret = i2c_transfer(adap, msgs, 2);
+	i2c_put_adapter(adap);
+	if (ret == 2) {
+		*val = buf[1];
+		ret = 0;
+	} else if (ret >= 0) {
+		ret = -EIO;
+	}
+	kfree(buf);
+	return ret;
+}
+
+/* write <reg>, <value> in one transfer. d->lock held by caller. */
+static int i2c_reg_xfer_write(struct i2c_reg *d, u8 val)
+{
+	struct i2c_adapter *adap;
+	struct i2c_msg msg;
+	u8 *buf;
+	int ret;
+
+	buf = kmalloc(2, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	adap = i2c_get_adapter(d->adapter);
+	if (!adap) {
+		kfree(buf);
+		return -ENODEV;
+	}
+	buf[0] = d->reg;
+	buf[1] = val;
+	msg.addr = d->addr;
+	msg.flags = 0;
+	msg.len = 2;
+	msg.buf = buf;
+
+	ret = i2c_transfer(adap, &msg, 1);
+	i2c_put_adapter(adap);
+	ret = (ret == 1) ? 0 : (ret < 0 ? ret : -EIO);
+	kfree(buf);
+	return ret;
+}
+
+/* d->lock must NOT be held */
+static int i2c_reg_read(struct i2c_reg *d, u8 *val)
+{
+	int ret;
+
+	mutex_lock(&d->lock);
+	ret = d->dead ? -ENODEV : i2c_reg_xfer_read(d, val);
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static int i2c_reg_write(struct i2c_reg *d, u8 val)
+{
+	int ret;
+
+	mutex_lock(&d->lock);
+	ret = d->dead ? -ENODEV : i2c_reg_xfer_write(d, val);
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static int i2c_fop_open(struct inode *inode, struct file *f)
+{
+	struct i2c_reg *d = container_of(f->private_data, struct i2c_reg, misc);
+
+	kref_get(&d->ref);
+	f->private_data = d;
+	return 0;
+}
+
+static int i2c_fop_release(struct inode *inode, struct file *f)
+{
+	struct i2c_reg *d = f->private_data;
+
+	kref_put(&d->ref, i2c_reg_release_mem);
+	return 0;
+}
+
+static ssize_t i2c_fop_read(struct file *f, char __user *ubuf, size_t len,
+			    loff_t *ppos)
+{
+	struct i2c_reg *d = f->private_data;
+	char buf[8];
+	u8 val;
+	int ret, n;
+
+	if (!d->readable)
+		return -EPERM;
+	if (*ppos)
+		return 0;
+	ret = i2c_reg_read(d, &val);
+	if (ret)
+		return ret;
+	n = scnprintf(buf, sizeof(buf), "%u\n", val);
+	return simple_read_from_buffer(ubuf, len, ppos, buf, n);
+}
+
+static ssize_t i2c_fop_write(struct file *f, const char __user *ubuf,
+			     size_t len, loff_t *ppos)
+{
+	struct i2c_reg *d = f->private_data;
+	char buf[CMD_MAX], *s;
+	u8 val;
+	int ret;
+
+	if (!d->writable)
+		return -EPERM;
+	s = get_cmd(ubuf, len, buf);
+	if (IS_ERR(s))
+		return PTR_ERR(s);
+	if (kstrtou8(s, 0, &val))	/* decimal or 0x-hex */
+		return -EINVAL;
+	ret = i2c_reg_write(d, val);
+	return ret ? ret : len;
+}
+
+static const struct file_operations i2c_fops = {
+	.owner = THIS_MODULE,
+	.open = i2c_fop_open,
+	.release = i2c_fop_release,
+	.read = i2c_fop_read,
+	.write = i2c_fop_write,
+};
+
 /* ------------------------------------------------- removal (g_lock held) */
 
 static void remove_gpio_dev(struct gpio_dev *d)
@@ -556,6 +791,89 @@ static void remove_bus_dev(struct bus_dev *b)
 		gpiod_put(b->pins[i]);
 	mutex_unlock(&b->lock);
 	kref_put(&b->ref, bus_dev_release_mem);
+}
+
+static void remove_i2c_ev_rule(struct i2c_ev_rule *r)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ev_lock, flags);
+	list_del(&r->node);
+	spin_unlock_irqrestore(&ev_lock, flags);
+	kfree(r);
+}
+
+static void remove_i2c_rule(struct i2c_rule *r)
+{
+	if (r->active) {
+		input_report_key(idev, r->code, 0);
+		input_sync(idev);
+	}
+	list_del(&r->node);
+	kfree(r);
+}
+
+static void remove_i2c_reg(struct i2c_reg *d)
+{
+	struct i2c_rule *r, *tmp;
+	struct i2c_ev_rule *er, *etmp;
+
+	list_for_each_entry_safe(r, tmp, &i2c_rules, node)
+		if (r->reg == d)
+			remove_i2c_rule(r);
+	list_for_each_entry_safe(er, etmp, &ev_i2c_rules, node)
+		if (er->reg_id == d->id)
+			remove_i2c_ev_rule(er);
+
+	list_del(&d->node);
+	misc_deregister(&d->misc);
+	mutex_lock(&d->lock);
+	d->dead = true;
+	mutex_unlock(&d->lock);
+	kref_put(&d->ref, i2c_reg_release_mem);
+}
+
+static struct i2c_reg *find_i2c(const char *name)
+{
+	struct i2c_reg *d;
+
+	list_for_each_entry(d, &i2c_regs, node)
+		if (!strcmp(d->name, name))
+			return d;
+	return NULL;
+}
+
+static struct i2c_reg *find_i2c_id(unsigned int id)
+{
+	struct i2c_reg *d;
+
+	list_for_each_entry(d, &i2c_regs, node)
+		if (d->id == id)
+			return d;
+	return NULL;
+}
+
+/* g_lock held (ev_i2c_rules is only modified under g_lock + ev_lock) */
+static struct i2c_ev_rule *find_i2c_ev_rule(unsigned int code,
+					    unsigned int reg_id, u8 val)
+{
+	struct i2c_ev_rule *r;
+
+	list_for_each_entry(r, &ev_i2c_rules, node)
+		if (r->code == code && r->reg_id == reg_id && r->value == val)
+			return r;
+	return NULL;
+}
+
+static struct i2c_rule *find_i2c_rule(const struct i2c_reg *d, u8 val,
+				      unsigned int code)
+{
+	struct i2c_rule *r;
+
+	list_for_each_entry(r, &i2c_rules, node)
+		if (r->reg == d && r->value == val && r->code == code)
+			return r;
+	return NULL;
 }
 
 /* ---------------------------------------------------- control handlers */
@@ -757,6 +1075,7 @@ static int idev_add_key(unsigned int code)
 {
 	struct input_dev *old = idev, *n;
 	struct rule *r;
+	struct i2c_rule *ir;
 	int ret;
 
 	if (test_bit(code, old->keybit))
@@ -781,6 +1100,9 @@ static int idev_add_key(unsigned int code)
 	list_for_each_entry(r, &rules, node)
 		if (r->active)
 			input_report_key(n, r->code, 1);
+	list_for_each_entry(ir, &i2c_rules, node)
+		if (ir->active)
+			input_report_key(n, ir->code, 1);
 	input_sync(n);
 	vdbg("input device re-registered, now advertises key %u\n", code);
 	return 0;
@@ -916,6 +1238,7 @@ out:
 
 static int h_delete(char *cmd)
 {
+	struct i2c_reg *ireg;
 	struct gpio_dev *g;
 	struct bus_dev *b;
 	unsigned int id, code, bus;
@@ -947,12 +1270,321 @@ static int h_delete(char *cmd)
 		}
 	} else if ((g = find_gpio(cmd)) != NULL) {
 		remove_gpio_dev(g);
+	} else if ((ireg = find_i2c(cmd)) != NULL) {
+		remove_i2c_reg(ireg);
 	} else if (!strncmp(cmd, "gpiobus", 7) &&
 		   !kstrtouint(cmd + 7, 10, &id) && (b = find_bus(id))) {
 		remove_bus_dev(b);
 	} else {
 		ret = -ENOENT;
 	}
+	mutex_unlock(&g_lock);
+	return ret;
+}
+
+/* "<name>:<adapter>:<addr>:<reg>[:r|w|rw]" */
+static int h_i2c_create(char *cmd)
+{
+	char *name = strsep(&cmd, ":"), *sa = strsep(&cmd, ":");
+	char *sd = strsep(&cmd, ":"), *sr = strsep(&cmd, ":");
+	char *mode = strsep(&cmd, ":");
+	struct i2c_adapter *adap;
+	struct i2c_reg *d;
+	bool rd, wr;
+	int adapter, ret;
+	u16 addr;
+	u8 reg;
+
+	if (!name || !sa || !sd || !sr || cmd)	/* cmd != NULL: too many fields */
+		return -EINVAL;
+	if (!valid_name(name) || kstrtoint(sa, 0, &adapter) || adapter < 0 ||
+	    kstrtou16(sd, 0, &addr) || addr < 0x03 || addr > 0x77 ||
+	    kstrtou8(sr, 0, &reg))
+		return -EINVAL;
+
+	mode = mode ? strim(mode) : "r";
+	if (!strcmp(mode, "r")) {
+		rd = true; wr = false;
+	} else if (!strcmp(mode, "w")) {
+		rd = false; wr = true;
+	} else if (!strcmp(mode, "rw")) {
+		rd = true; wr = true;
+	} else {
+		return -EINVAL;
+	}
+
+	adap = i2c_get_adapter(adapter);	/* must exist now; not pinned afterwards */
+	if (!adap)
+		return -ENODEV;
+	i2c_put_adapter(adap);
+
+	d = kzalloc(sizeof(*d), GFP_KERNEL);
+	if (!d)
+		return -ENOMEM;
+	strscpy(d->name, name, sizeof(d->name));
+	d->adapter = adapter;
+	d->addr = addr;
+	d->reg = reg;
+	d->readable = rd;
+	d->writable = wr;
+	mutex_init(&d->lock);
+	kref_init(&d->ref);
+
+	mutex_lock(&g_lock);
+	if (name_in_use(d->name)) {
+		ret = -EEXIST;
+		goto err;
+	}
+	d->id = ++i2c_next_id;
+	d->misc.minor = MISC_DYNAMIC_MINOR;
+	d->misc.name = d->name;
+	d->misc.fops = &i2c_fops;
+	d->misc.mode = 0660;
+	ret = misc_register(&d->misc);
+	if (ret)
+		goto err;
+	list_add_tail(&d->node, &i2c_regs);
+	mutex_unlock(&g_lock);
+	return 0;
+
+err:
+	mutex_unlock(&g_lock);
+	kfree(d);
+	return ret;
+}
+
+/* "<name>:<value>:<code>" (s is modified) */
+static int parse_i2c_rule(char *s, char **name, u8 *val, unsigned int *code)
+{
+	char *a = strsep(&s, ":"), *b = strsep(&s, ":"), *c = strsep(&s, ":");
+
+	if (!a || !b || !c || s)
+		return -EINVAL;
+	if (kstrtou8(b, 0, val) || kstrtouint(c, 10, code))
+		return -EINVAL;
+	*name = a;
+	return 0;
+}
+
+/* "<event_key>:<name>:<value>" (s is modified) */
+static int parse_i2c_ev(char *s, unsigned int *code, char **name, u8 *val)
+{
+	char *a = strsep(&s, ":"), *b = strsep(&s, ":"), *c = strsep(&s, ":");
+
+	if (!a || !b || !c || s)
+		return -EINVAL;
+	if (kstrtouint(a, 10, code) || kstrtou8(c, 0, val))
+		return -EINVAL;
+	*name = b;
+	return 0;
+}
+
+/* "<name>", "rule:<name>:<value>:<code>" or "evrule:<key>:<name>:<value>" */
+static int h_i2c_delete(char *cmd)
+{
+	struct i2c_reg *d;
+	struct i2c_rule *r;
+	unsigned int code;
+	char *name;
+	u8 val;
+	int ret = 0;
+
+	mutex_lock(&g_lock);
+	if (!strncmp(cmd, "evrule:", 7)) {
+		struct i2c_ev_rule *er;
+		unsigned int key;
+
+		ret = parse_i2c_ev(cmd + 7, &key, &name, &val);
+		if (!ret) {
+			d = find_i2c(name);
+			er = d ? find_i2c_ev_rule(key, d->id, val) : NULL;
+			if (er)
+				remove_i2c_ev_rule(er);
+			else
+				ret = -ENOENT;
+		}
+	} else if (!strncmp(cmd, "rule:", 5)) {
+		ret = parse_i2c_rule(cmd + 5, &name, &val, &code);
+		if (!ret) {
+			d = find_i2c(name);
+			r = d ? find_i2c_rule(d, val, code) : NULL;
+			if (r)
+				remove_i2c_rule(r);
+			else
+				ret = -ENOENT;
+		}
+	} else {
+		d = find_i2c(cmd);
+		if (d)
+			remove_i2c_reg(d);
+		else
+			ret = -ENOENT;
+	}
+	mutex_unlock(&g_lock);
+	return ret;
+}
+
+/* "<name>:<value>:<code>" */
+static int h_i2c_rule(char *cmd)
+{
+	struct i2c_reg *d;
+	struct i2c_rule *r;
+	unsigned int code;
+	char *name;
+	u8 val;
+	int ret;
+
+	ret = parse_i2c_rule(cmd, &name, &val, &code);
+	if (ret)
+		return ret;
+	if (code == 0 || code > KEY_MAX)
+		return -EINVAL;
+
+	mutex_lock(&g_lock);
+	d = find_i2c(name);
+	if (!d) {
+		ret = -ENOENT;
+		goto out;
+	}
+	if (!d->readable) {
+		ret = -EOPNOTSUPP;	/* source register must be readable */
+		goto out;
+	}
+	if (find_i2c_rule(d, val, code)) {
+		ret = -EEXIST;
+		goto out;
+	}
+	r = kzalloc(sizeof(*r), GFP_KERNEL);
+	if (!r) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	r->reg = d;
+	r->value = val;
+	r->code = code;
+
+	ret = idev_add_key(code);
+	if (ret) {
+		kfree(r);
+		goto out;
+	}
+	list_add_tail(&r->node, &i2c_rules);
+	vdbg("i2c rule added: %s == %u -> key %u\n", d->name, val, code);
+out:
+	mutex_unlock(&g_lock);
+	return ret;
+}
+
+/* "<event_key>:<name>:<value>" */
+static int h_i2c_ev_rule(char *cmd)
+{
+	struct i2c_reg *d;
+	struct i2c_ev_rule *r;
+	unsigned int code;
+	unsigned long flags;
+	char *name;
+	u8 val;
+	int ret;
+
+	ret = parse_i2c_ev(cmd, &code, &name, &val);
+	if (ret)
+		return ret;
+	if (code == 0 || code > KEY_MAX)
+		return -EINVAL;
+
+	mutex_lock(&g_lock);
+	d = find_i2c(name);
+	if (!d) {
+		ret = -ENOENT;
+		goto out;
+	}
+	if (!d->writable) {
+		ret = -EOPNOTSUPP;	/* target register must be writable */
+		goto out;
+	}
+	if (find_i2c_ev_rule(code, d->id, val)) {
+		ret = -EEXIST;
+		goto out;
+	}
+	r = kzalloc(sizeof(*r), GFP_KERNEL);
+	if (!r) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	r->code = code;
+	r->reg_id = d->id;
+	r->value = val;
+
+	spin_lock_irqsave(&ev_lock, flags);
+	list_add_tail(&r->node, &ev_i2c_rules);
+	spin_unlock_irqrestore(&ev_lock, flags);
+out:
+	mutex_unlock(&g_lock);
+	return ret;
+}
+
+/* g_lock held: delete every rule and device, drop queued actions */
+static void remove_everything(void)
+{
+	struct ev_rule *er, *et;
+	struct i2c_ev_rule *ie, *iet;
+	struct rule *r, *rt;
+	struct i2c_rule *ir, *irt;
+	struct gpio_dev *g, *gt;
+	struct bus_dev *b, *bt;
+	struct i2c_reg *ig, *igt;
+	unsigned long flags;
+
+	list_for_each_entry_safe(er, et, &ev_rules, node)
+		remove_ev_rule(er);
+	list_for_each_entry_safe(ie, iet, &ev_i2c_rules, node)
+		remove_i2c_ev_rule(ie);
+	list_for_each_entry_safe(r, rt, &rules, node)
+		remove_rule(r);
+	list_for_each_entry_safe(ir, irt, &i2c_rules, node)
+		remove_i2c_rule(ir);
+	list_for_each_entry_safe(g, gt, &gpio_devs, node)
+		remove_gpio_dev(g);
+	list_for_each_entry_safe(b, bt, &bus_devs, node)
+		remove_bus_dev(b);
+	list_for_each_entry_safe(ig, igt, &i2c_regs, node)
+		remove_i2c_reg(ig);
+
+	spin_lock_irqsave(&ev_lock, flags);
+	kfifo_reset(&ev_fifo);
+	spin_unlock_irqrestore(&ev_lock, flags);
+}
+
+/* Replace the input device by one with no keys (g_lock held). */
+static int idev_reset(void)
+{
+	struct input_dev *old = idev, *n;
+	int ret;
+
+	if (bitmap_empty(old->keybit, KEY_CNT))
+		return 0;
+	n = alloc_idev();
+	if (!n)
+		return -ENOMEM;
+	idev = n;
+	ret = input_register_device(n);
+	if (ret) {
+		idev = old;
+		input_free_device(n);
+		return ret;
+	}
+	input_unregister_device(old);
+	return 0;
+}
+
+/* any write */
+static int h_reset(char *cmd)
+{
+	int ret;
+
+	mutex_lock(&g_lock);
+	remove_everything();	/* releases held keys on the current device */
+	ret = idev_reset();
 	mutex_unlock(&g_lock);
 	return ret;
 }
@@ -992,6 +1624,11 @@ static struct ctl_dev ctl_devs[] = {
 	CTL(NAME_BUS, h_bus_create),
 	CTL(NAME_RULE, h_rule),
 	CTL(NAME_EVRULE, h_ev_rule),
+	CTL(NAME_I2C_CREATE, h_i2c_create),
+	CTL(NAME_I2C_DELETE, h_i2c_delete),
+	CTL(NAME_I2C_RULE, h_i2c_rule),
+	CTL(NAME_I2C_EVRULE, h_i2c_ev_rule),
+	CTL(NAME_RESET, h_reset),
 };
 
 /* ------------------------------------------------------------- polling */
@@ -1000,7 +1637,11 @@ static void poll_fn(struct work_struct *w)
 {
 	struct bus_dev *b;
 	struct rule *r;
+	struct i2c_reg *d;
+	struct i2c_rule *ir;
 	u64 val;
+	u8 v;
+	int err;
 	unsigned int need = DIV_ROUND_UP(debounce_ms, poll_ms ? poll_ms : 1);
 
 	if (!need)
@@ -1043,6 +1684,40 @@ static void poll_fn(struct work_struct *w)
 			}
 		}
 	}
+
+	/* i2c registers: a register read is atomic, so no debounce */
+	list_for_each_entry(d, &i2c_regs, node) {
+		if (!d->readable)
+			continue;
+		err = i2c_reg_read(d, &v);
+		if (err) {
+			if (err != d->last_err)
+				vdbg("i2c %s: read failed (%d)\n", d->name, err);
+			d->last_err = err;
+			continue;
+		}
+		d->last_err = 0;
+		if (!d->have_last || d->last != v) {
+			vdbg("i2c %s: value %u\n", d->name, v);
+			d->last = v;
+			d->have_last = true;
+		}
+		list_for_each_entry(ir, &i2c_rules, node) {
+			bool match;
+
+			if (ir->reg != d)
+				continue;
+			match = (ir->value == v);
+			if (match != ir->active) {
+				ir->active = match;
+				vdbg("i2c %s == %u: key %u %s\n", d->name,
+				     ir->value, ir->code,
+				     match ? "pressed" : "released");
+				input_report_key(idev, ir->code, match);
+				input_sync(idev);
+			}
+		}
+	}
 	mutex_unlock(&g_lock);
 
 	schedule_delayed_work(&poll_work, msecs_to_jiffies(poll_ms ? poll_ms : 1));
@@ -1055,20 +1730,32 @@ static void ev_event(struct input_handle *handle, unsigned int type,
 		     unsigned int code, int value)
 {
 	struct ev_rule *r;
+	struct i2c_ev_rule *ir;
 	struct ev_action a;
 	unsigned long flags;
 	bool queued = false;
 
-	// if (type != EV_KEY || value != 1)	/* key press only, no release/repeat */
-	if (type != EV_KEY)
+	if (type != EV_KEY || value != 1)	/* key press only, no release/repeat */
 		return;
 
 	spin_lock_irqsave(&ev_lock, flags);
 	list_for_each_entry(r, &ev_rules, node) {
 		if (r->code != code)
 			continue;
-		a.bus_id = r->bus_id;
-		a.value = value ? r->value : 0;
+		a.i2c = false;
+		a.id = r->bus_id;
+		a.value = r->value;
+		if (kfifo_in(&ev_fifo, &a, 1))
+			queued = true;
+		else
+			pr_warn_ratelimited("gpio_vbus: event queue full, action dropped\n");
+	}
+	list_for_each_entry(ir, &ev_i2c_rules, node) {
+		if (ir->code != code)
+			continue;
+		a.i2c = true;
+		a.id = ir->reg_id;
+		a.value = ir->value;
 		if (kfifo_in(&ev_fifo, &a, 1))
 			queued = true;
 		else
@@ -1080,13 +1767,15 @@ static void ev_event(struct input_handle *handle, unsigned int type,
 		schedule_work(&ev_work);
 }
 
-/* Process context: GPIO access may sleep. Actions run in event order. */
+/* Process context: GPIO/i2c access may sleep. Actions run in event order. */
 static void ev_work_fn(struct work_struct *w)
 {
 	struct ev_action a;
 	struct bus_dev *b;
+	struct i2c_reg *d;
 	unsigned long flags;
 	unsigned int got;
+	int err;
 
 	for (;;) {
 		spin_lock_irqsave(&ev_lock, flags);
@@ -1096,9 +1785,19 @@ static void ev_work_fn(struct work_struct *w)
 			break;
 
 		mutex_lock(&g_lock);
-		b = find_bus(a.bus_id);	/* bus may have been deleted meanwhile */
-		if (b)
-			bus_write_value(b, a.value);
+		if (a.i2c) {
+			d = find_i2c_id(a.id);	/* may have been deleted meanwhile */
+			if (d && d->writable) {
+				err = i2c_reg_write(d, (u8)a.value);
+				if (err)
+					vdbg("i2c %s: event write failed (%d)\n",
+					     d->name, err);
+			}
+		} else {
+			b = find_bus(a.id);
+			if (b)
+				bus_write_value(b, a.value);
+		}
 		mutex_unlock(&g_lock);
 	}
 }
@@ -1212,10 +1911,6 @@ err:
 
 static void __exit gpio_vbus_exit(void)
 {
-	struct gpio_dev *g, *gt;
-	struct bus_dev *b, *bt;
-	struct rule *r, *rt;
-	struct ev_rule *er, *et;
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(ctl_devs); i++)
@@ -1225,14 +1920,7 @@ static void __exit gpio_vbus_exit(void)
 	cancel_delayed_work_sync(&poll_work);
 
 	mutex_lock(&g_lock);
-	list_for_each_entry_safe(er, et, &ev_rules, node)
-		remove_ev_rule(er);
-	list_for_each_entry_safe(r, rt, &rules, node)
-		remove_rule(r);
-	list_for_each_entry_safe(g, gt, &gpio_devs, node)
-		remove_gpio_dev(g);
-	list_for_each_entry_safe(b, bt, &bus_devs, node)
-		remove_bus_dev(b);
+	remove_everything();
 	mutex_unlock(&g_lock);
 
 	platform_device_unregister(vbus_pdev);
